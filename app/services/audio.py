@@ -4,7 +4,10 @@ Audio conversion and streaming utilities.
 
 import io
 import struct
+import threading
+from typing import Iterator
 
+import ffmpeg
 import torch
 import torchaudio
 
@@ -157,3 +160,56 @@ def get_mime_type(fmt: str) -> str:
         'flac': 'audio/flac',
     }
     return mime_types.get(fmt, f'audio/{fmt}')
+
+
+def stream_pcm_to_mp3(
+    pcm_chunk_iterator: Iterator[bytes],
+    sample_rate: int,
+    num_channels: int = 1,
+    bitrate: str = '128k',
+) -> Iterator[bytes]:
+    """
+    Stream PCM audio chunks to MP3 using ffmpeg.
+
+    Args:
+        pcm_chunk_iterator: Iterator yielding PCM bytes (16-bit signed, little-endian)
+        sample_rate: Audio sample rate
+        num_channels: Number of audio channels
+        bitrate: MP3 bitrate (e.g., '128k', '192k')
+
+    Yields:
+        MP3 encoded audio chunks
+    """
+    process = (
+        ffmpeg.input(
+            'pipe:',
+            format='s16le',
+            acodec='pcm_s16le',
+            ar=sample_rate,
+            ac=num_channels,
+        )
+        .output('pipe:', format='mp3', audio_bitrate=bitrate)
+        .run_async(pipe_stdin=True, pipe_stdout=True, pipe_stderr=True)
+    )
+
+    def feed_input():
+        try:
+            for pcm_chunk in pcm_chunk_iterator:
+                process.stdin.write(pcm_chunk)
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    feeder_thread = threading.Thread(target=feed_input, daemon=True)
+    feeder_thread.start()
+
+    try:
+        while True:
+            chunk = process.stdout.read(4096)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        process.stdout.close()
+        feeder_thread.join(timeout=1.0)
+        process.wait()

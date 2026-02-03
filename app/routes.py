@@ -18,6 +18,7 @@ from app.logging_config import get_logger
 from app.services.audio import (
     convert_audio,
     get_mime_type,
+    stream_pcm_to_mp3,
     tensor_to_pcm_bytes,
     validate_format,
     write_wav_header,
@@ -109,9 +110,9 @@ def generate_speech():
     voice = data.get('voice', 'alba')
     stream_request = data.get('stream', False)
 
-    # Determine format based on streaming
+    # Determine format based on streaming (mp3 is default for OpenAI compatibility)
     if stream_request:
-        response_format = data.get('response_format', 'pcm')
+        response_format = data.get('response_format', 'mp3')
     else:
         response_format = data.get('response_format', 'mp3')
 
@@ -168,11 +169,10 @@ def _generate_file(tts, voice_state, text: str, fmt: str):
 
 def _stream_audio(tts, voice_state, text: str, fmt: str):
     """Stream audio chunks."""
-    # Normalize streaming format: we always emit PCM bytes, optionally wrapped
-    # in a WAV container. For non-PCM/WAV formats (e.g. mp3, opus), coerce to
-    # raw PCM to avoid mismatched content-type vs. payload.
+    # Normalize streaming format: we support PCM, WAV, and MP3.
+    # For unsupported formats, fall back to PCM.
     stream_fmt = fmt
-    if stream_fmt not in ('pcm', 'wav'):
+    if stream_fmt not in ('pcm', 'wav', 'mp3'):
         logger.warning(
             "Requested streaming format '%s' is not supported for streaming; "
             "falling back to 'pcm'.",
@@ -180,7 +180,7 @@ def _stream_audio(tts, voice_state, text: str, fmt: str):
         )
         stream_fmt = 'pcm'
 
-    def generate():
+    def generate_pcm():
         stream = tts.generate_audio_stream(voice_state, text)
         for chunk_tensor in stream:
             yield tensor_to_pcm_bytes(chunk_tensor)
@@ -189,8 +189,13 @@ def _stream_audio(tts, voice_state, text: str, fmt: str):
         # Yield WAV header first if streaming as WAV
         if stream_fmt == 'wav':
             yield write_wav_header(tts.sample_rate, num_channels=1, bits_per_sample=16)
-        yield from generate()
+        yield from generate_pcm()
+
+    def stream_as_mp3():
+        yield from stream_pcm_to_mp3(generate_pcm(), tts.sample_rate)
 
     mimetype = get_mime_type(stream_fmt)
 
+    if stream_fmt == 'mp3':
+        return Response(stream_with_context(stream_as_mp3()), mimetype=mimetype)
     return Response(stream_with_context(stream_with_header()), mimetype=mimetype)
